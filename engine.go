@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"sync"
 	"time"
 
@@ -21,12 +22,17 @@ import (
 // operations require successful initialization; they never discover or load
 // other accounts implicitly. Engine must not be copied after first use.
 type Engine struct {
-	ctx              context.Context
-	session          *gocql.Session
-	keyspace         string
-	adapter          Adapter
-	domains          map[string]Domain
-	eventTasks       sync.WaitGroup
+	ctx      context.Context
+	session  *gocql.Session
+	keyspace string
+	adapter  Adapter
+	domains  map[string]Domain
+	// Asynchronous tasks (deliveries, wakeup cleanup). A counter rather than a
+	// WaitGroup: Wait must be safe while new tasks keep starting.
+	taskMu           sync.Mutex
+	taskIdle         *sync.Cond
+	tasks            int
+	failures         map[slaRow]int                 // consecutive worker failures per object, guarded by mu
 	deliveries       map[slaRow]*slaPendingDelivery // guarded by mu
 	mu               sync.Mutex
 	accounts         map[string]bool
@@ -197,6 +203,80 @@ func (s *Engine) applyAt(ctx context.Context, object Object, now int64) error {
 	return s.apply(ctx, object, now)
 }
 
+// Wait blocks until the asynchronous work started so far finishes: SLA event
+// deliveries and wakeup cleanups. Call it on shutdown after cancelling the
+// service context (then FlushPolicyStats), and in tests before asserting.
+func (s *Engine) Wait() {
+	s.taskMu.Lock()
+	defer s.taskMu.Unlock()
+	for s.tasks > 0 {
+		s.taskIdle.Wait()
+	}
+}
+
+// goTask runs f asynchronously as a task Wait waits for.
+func (s *Engine) goTask(f func()) {
+	s.taskMu.Lock()
+	s.tasks++
+	s.taskMu.Unlock()
+	go func() {
+		defer func() {
+			s.taskMu.Lock()
+			s.tasks--
+			if s.tasks == 0 {
+				s.taskIdle.Broadcast()
+			}
+			s.taskMu.Unlock()
+		}()
+		f()
+	}()
+}
+
+// FlushPolicyStats writes the policy statistics changed since the last flush.
+// Workers flush every 10 seconds; call it on shutdown to keep the last ones.
+func (s *Engine) FlushPolicyStats(ctx context.Context) {
+	s.flushPolicyStats(ctx)
+}
+
+// Recover loads the account's job buckets that became due (the current and
+// next hour) and drops expired cached jobs. Workers call it every 30 seconds;
+// engines built with Options.NoWorkers call it themselves.
+func (s *Engine) Recover(ctx context.Context, account string) error {
+	if err := s.requireAccount(account); err != nil {
+		return err
+	}
+	return s.recoverAccount(ctx, account)
+}
+
+// Wakeup is a scheduled recomputation of one object.
+type Wakeup struct {
+	ObjectType, ObjectID string
+	Due                  int64 // Unix ms.
+	Hour                 int64 // sla_jobs partition hour (Due / 3600000).
+	ID                   string
+}
+
+// Wakeups lists the account's wakeups held in memory: due and current/next
+// hour jobs. Later jobs stay only in sla_jobs until their hour is loaded.
+// Intended for diagnostics and tests.
+func (s *Engine) Wakeups(account string) []Wakeup {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Wakeup
+	for row := range s.accountRows[account] {
+		for _, j := range s.jobsOf(row) {
+			out = append(out, Wakeup{ObjectType: j.ObjectType, ObjectID: j.ObjectID, Due: j.Due, Hour: j.Hour, ID: j.ID})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Due != out[j].Due {
+			return out[i].Due < out[j].Due
+		}
+		return out[i].ObjectID+out[i].ID < out[j].ObjectID+out[j].ID
+	})
+	return out
+}
+
 // RunDue evaluates one object now and consumes its due jobs, exactly as a
 // worker does. Hosts can use it to force a recomputation; tests built with
 // Options.NoWorkers use it to drive the scheduler deterministically.
@@ -262,7 +342,9 @@ func buildSLALib(ctx context.Context, session *gocql.Session, keyspace string, a
 		wake:             make(chan struct{}, 1),
 		account:          acclientAccountForSLA,
 		now:              func() int64 { return time.Now().UnixMilli() },
+		failures:         map[slaRow]int{},
 	}
+	s.taskIdle = sync.NewCond(&s.taskMu)
 	return s
 }
 
@@ -392,9 +474,7 @@ func (s *Engine) commitEvaluation(ctx context.Context, row slaRow, d State, even
 		if delivery, _ := ctx.Value(slaDeliveryKey).(*slaDelivery); delivery != nil {
 			delivery.pending = pending
 		}
-		s.eventTasks.Add(1)
-		go func() {
-			defer s.eventTasks.Done()
+		s.goTask(func() {
 			defer func() {
 				s.mu.Lock()
 				delete(s.deliveries, row)
@@ -408,7 +488,7 @@ func (s *Engine) commitEvaluation(ctx context.Context, row slaRow, d State, even
 					return
 				}
 			}
-		}()
+		})
 	}
 	return s.enqueue(ctx, row, d.NextCheck)
 }
@@ -453,11 +533,18 @@ func (s *Engine) runWorkers(ctx context.Context) error {
 					return
 				case row := <-queue:
 					workCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-					err := s.process(workCtx, row, time.Now().UnixMilli())
+					now := time.Now().UnixMilli()
+					err := s.process(workCtx, row, now)
 					cancel()
-					if err != nil && ctx.Err() == nil {
+					if err == nil {
+						s.mu.Lock()
+						delete(s.failures, row)
+						s.mu.Unlock()
+					} else if ctx.Err() == nil {
 						log.Err(row.Account, err, "SLA recompute", row.ID)
-						s.schedule(row, time.Now().UnixMilli()+5000)
+						if due, ok := s.retryAfterFailure(row, now); ok {
+							s.schedule(row, due)
+						}
 					}
 					s.mu.Lock()
 					delete(s.running, row)
@@ -766,15 +853,13 @@ func (s *Engine) ApplyChange(ctx context.Context, o Object, changedAt int64) err
 		s.scheduleEarlier(row, now)
 		return nil
 	}
-	s.eventTasks.Add(1)
-	go func() {
-		defer s.eventTasks.Done()
+	s.goTask(func() {
 		defer s.releaseJobs(consumed)
 		if err := s.finishJobs(context.WithoutCancel(ctx), row, consumed); err != nil {
 			log.Err(row.Account, err, "SLA finish wakeup", row.ID)
 			s.scheduleEarlier(row, now)
 		}
-	}()
+	})
 	return nil
 }
 

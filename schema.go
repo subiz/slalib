@@ -5,7 +5,8 @@ package slalib
 // sla_jobs is a work queue: rows are rewritten and deleted constantly, and a
 // replayed or resurrected job only causes a redundant recomputation. A short
 // gc_grace_seconds therefore keeps tombstones from accumulating in the hour
-// partitions that recovery scans.
+// partitions that recovery scans. CREATE TABLE IF NOT EXISTS leaves existing
+// tables unchanged: apply these options to them with ALTER TABLE.
 func Schema(keyspace string) []string {
 	return []string{
 		`CREATE TABLE IF NOT EXISTS ` + keyspace + `.sla_jobs (

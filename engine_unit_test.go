@@ -317,7 +317,7 @@ func TestSLAEvaluationEventRetry(t *testing.T) {
 	if err := <-results; !errors.Is(err, callbackErr) {
 		t.Fatalf("first callback error=%v", err)
 	}
-	engine.eventTasks.Wait()
+	engine.Wait()
 	if len(history) != 0 || len(engine.jobs) == 0 || c.SlaDueAt != 0 {
 		t.Fatal("failed callback lost its retry or changed the object")
 	}
@@ -328,7 +328,7 @@ func TestSLAEvaluationEventRetry(t *testing.T) {
 	if err := <-results; err != nil {
 		t.Fatal(err)
 	}
-	engine.eventTasks.Wait()
+	engine.Wait()
 	if len(history) != 1 || calls != 2 || c.SlaDueAt != c.Created+60000 {
 		t.Fatalf("retry failed: events=%d calls=%d due=%d", len(history), calls, c.SlaDueAt)
 	}
@@ -364,14 +364,14 @@ func TestSLAWorkerRetriesFailedBreachDelivery(t *testing.T) {
 	if err := engine.Apply(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
-	engine.eventTasks.Wait()
+	engine.Wait()
 	fail = true
 	now += 30000
 	row := slaObjectRow(o)
 	if err := engine.process(context.Background(), row, now); !errors.Is(err, failure) {
 		t.Fatalf("worker error = %v, want callback failure", err)
 	}
-	engine.eventTasks.Wait()
+	engine.Wait()
 	if len(engine.jobs) == 0 || c.SlaBreachCount != 0 {
 		t.Fatal("failed delivery lost retry jobs or committed breach")
 	}
@@ -379,14 +379,14 @@ func TestSLAWorkerRetriesFailedBreachDelivery(t *testing.T) {
 	if err := engine.process(context.Background(), row, now); err != nil {
 		t.Fatal(err)
 	}
-	engine.eventTasks.Wait()
+	engine.Wait()
 	if c.SlaBreachCount != 1 || len(engine.jobs) != 0 {
 		t.Fatalf("retry: breaches=%d jobs=%d", c.SlaBreachCount, len(engine.jobs))
 	}
 	if err := engine.process(context.Background(), row, now); err != nil {
 		t.Fatal(err)
 	}
-	engine.eventTasks.Wait()
+	engine.Wait()
 	if c.SlaBreachCount != 1 || len(history) != 2 {
 		t.Fatalf("duplicate breach: count=%d events=%d", c.SlaBreachCount, len(history))
 	}
@@ -661,7 +661,7 @@ func testSLAPendingStartReply(t *testing.T, replyDelay int64) {
 		t.Fatal(err)
 	}
 	unblock()
-	engine.eventTasks.Wait()
+	engine.Wait()
 	mu.Lock()
 	starts := 0
 	for _, ev := range history {
@@ -676,7 +676,7 @@ func testSLAPendingStartReply(t *testing.T, replyDelay int64) {
 	if err := engine.process(ctx, slaObjectRow(o), slaTestNow+replyDelay); err != nil {
 		t.Fatal(err)
 	}
-	engine.eventTasks.Wait()
+	engine.Wait()
 	mu.Lock()
 	defer mu.Unlock()
 	completed := 0

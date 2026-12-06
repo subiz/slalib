@@ -6,7 +6,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/gocql/gocql"
 	"github.com/subiz/acclient/v2"
@@ -354,7 +353,7 @@ func (s *Engine) createPolicy(ctx context.Context, in *header.SLAPolicy) (*heade
 		newID = acclient.NewID2
 	}
 	p.Id = "sla" + strconv.FormatInt(newID(p.AccountId, "sla-policy"), 10)
-	p.Created = time.Now().UnixMilli()
+	p.Created = s.now()
 	p.Updated = p.Created
 	p.CreatedBy = header.FromGrpcCtx(ctx).GetCredential().GetIssuer()
 	p.UpdatedBy = p.CreatedBy
@@ -407,7 +406,7 @@ func (s *Engine) updatePolicy(ctx context.Context, in *header.SLAPolicy, fields 
 	p.Created = current.Created
 	p.CreatedBy = current.CreatedBy
 	p.RecordType = current.RecordType
-	p.Updated = time.Now().UnixMilli()
+	p.Updated = s.now()
 	p.UpdatedBy = header.FromGrpcCtx(ctx).GetCredential().GetIssuer()
 	normalizeSLAPolicy(p)
 	dom, err := s.domain(p.RecordType)
@@ -456,7 +455,7 @@ func (s *Engine) deletePolicy(ctx context.Context, account, typ, id string) erro
 	if removed == nil {
 		return log.EMissing(id, "SLA policy")
 	}
-	compactSLAPolicyRanks(remaining, time.Now().UnixMilli(), header.FromGrpcCtx(ctx).GetCredential().GetIssuer())
+	compactSLAPolicyRanks(remaining, s.now(), header.FromGrpcCtx(ctx).GetCredential().GetIssuer())
 	d = remaining
 	err = s.commitPolicies(ctx, account, typ, d)
 	if err != nil {

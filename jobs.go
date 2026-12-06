@@ -179,15 +179,18 @@ func (s *Engine) recoverAccount(ctx context.Context, account string) error {
 	firstHour := max(int64(1), cutoff/3600000)
 	s.mu.Lock()
 	// Cassandra TTL does not evict in-memory jobs. Keep retries until their
-	// durable row expires, then remove both the cached job and orphan wakeup.
+	// durable row expires or the job leaves the 24-hour retry window (cold
+	// recovery skips such jobs too), then remove the cached job and wakeup.
 	for row := range s.accountRows[account] {
 		for _, job := range s.jobsOf(row) {
-			if job.ExpiresAt > 0 && job.ExpiresAt <= now && !s.processing(job.key()) && !s.running[row] {
+			expired := job.ExpiresAt > 0 && job.ExpiresAt <= now || job.Due < now-slaRetryWindow.Milliseconds()
+			if expired && !s.processing(job.key()) && !s.running[row] {
 				s.dropJob(job.key())
 			}
 		}
 		if len(s.rowJobs[row]) == 0 {
 			delete(s.pending, row)
+			delete(s.failures, row)
 		}
 	}
 	if s.loadedHours[account] == nil {
@@ -323,4 +326,37 @@ func (s *Engine) finishJobs(ctx context.Context, row slaRow, jobs []slaJob) erro
 	}
 	s.mu.Unlock()
 	return nil
+}
+
+const (
+	slaRetryMin = 5 * time.Second
+	slaRetryMax = 10 * time.Minute
+	// slaRetryWindow matches cold recovery: jobs overdue by more than 24 hours
+	// are not reloaded after a restart, so they are not retried either.
+	slaRetryWindow = 24 * time.Hour
+)
+
+// retryAfterFailure records a failed worker run and returns when to retry:
+// 5s, doubling up to 10 minutes. It reports false when the object has no
+// cached job left (all expired or outside the retry window), so a persistent
+// failure stops instead of retrying forever. The next business change of the
+// object schedules a fresh evaluation.
+func (s *Engine) retryAfterFailure(row slaRow, now int64) (int64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	live := false
+	for _, j := range s.jobsOf(row) {
+		live = live || j.Due >= now-slaRetryWindow.Milliseconds()
+	}
+	if !live {
+		delete(s.failures, row)
+		return 0, false
+	}
+	n := s.failures[row]
+	s.failures[row] = n + 1
+	delay := slaRetryMax
+	if n < 20 {
+		delay = min(slaRetryMin<<n, slaRetryMax)
+	}
+	return now + delay.Milliseconds(), true
 }

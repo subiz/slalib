@@ -74,7 +74,7 @@ func newSLAIntegration(t *testing.T, observers ...gocql.QueryObserver) *slaInteg
 func (f *slaIntegration) restart() {
 	f.t.Helper()
 	if f.engine != nil {
-		f.engine.eventTasks.Wait()
+		f.engine.Wait()
 		for _, job := range f.engine.jobs {
 			f.jobHours[job.Hour] = true
 		}
@@ -93,7 +93,7 @@ func (f *slaIntegration) restart() {
 
 func (f *slaIntegration) cleanup() {
 	if f.engine != nil {
-		f.engine.eventTasks.Wait()
+		f.engine.Wait()
 		for _, job := range f.engine.jobs {
 			f.jobHours[job.Hour] = true
 		}
@@ -115,6 +115,9 @@ func (f *slaIntegration) ctx() context.Context {
 // policy creates a website conversation policy created a day before the test start.
 func (f *slaIntegration) policy(first, next int64) *header.SLAPolicy {
 	f.t.Helper()
+	now := f.now.Load()
+	f.now.Store(slaIntegrationStart - 86400000)
+	defer f.now.Store(now)
 	p, err := f.engine.CreatePolicy(f.ctx(), &header.SLAPolicy{AccountId: f.account, RecordType: "conversation", Name: "support", Action: "set", FirstContactDueSec: first, ContactIntervalSec: next, ConvoConditions: slaTestChannelFilter("website")})
 	if err != nil {
 		f.t.Fatal(err)

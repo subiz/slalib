@@ -14,13 +14,17 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
-// Metadata retained with each event is used to reconstruct the SLA evaluation.
-const slaMetadataKey = "_sla_metadata"
+// MetadataKey is the payload field where RecordEvent keeps the metadata used to
+// reconstruct the SLA evaluation. Hosts strip it from copies sent to clients
+// and must keep it in storage.
+const MetadataKey = "_sla_metadata"
+
+const slaMetadataKey = MetadataKey
 
 // RecordEvent converts a transition into the header.Event the host persists
 // in its event store. Metadata needed to replay the evaluation (revision,
-// policy snapshot, pinned calendar, durations) is kept in the payload under a
-// private key, hidden from clients.
+// policy snapshot, pinned calendar, durations, application time) is kept in
+// the payload under a private key, hidden from clients.
 func RecordEvent(record Event) (*header.Event, error) {
 	event := slaHeaderEvent(record)
 	if record.Target != nil {
@@ -40,6 +44,10 @@ func RecordEvent(record Event) (*header.Event, error) {
 	}
 	if record.BusinessHours != nil {
 		metadata["BusinessHours"] = record.BusinessHours
+	}
+	if record.AppliedAt != 0 {
+		// Conversation keys also encode it; other domains rely on this field.
+		metadata["AppliedAt"] = record.AppliedAt
 	}
 	raw, err := json.Marshal(metadata)
 	if err != nil {
@@ -67,6 +75,9 @@ func ReadRecord(event *header.Event) (Event, bool, error) {
 		r.BusinessHours = metadata.BusinessHours
 		r.DurationSec, r.RemindSec = metadata.DurationSec, metadata.RemindSec
 		r.Fingerprint = metadata.Fingerprint
+		if metadata.AppliedAt != 0 {
+			r.AppliedAt = metadata.AppliedAt
+		}
 	}
 	if r.Target != nil {
 		r.Target.DurationSec, r.Target.RemindSec = r.DurationSec, r.RemindSec

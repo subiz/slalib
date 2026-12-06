@@ -12,6 +12,7 @@ import (
 
 	"github.com/gocql/gocql"
 	"github.com/subiz/header"
+	"google.golang.org/protobuf/proto"
 )
 
 // Observe real partition reads rather than relying only on cache flags.
@@ -391,5 +392,73 @@ func TestSLAIntegrationPoliciesPerType(t *testing.T) {
 	}
 	if len(ids) != 1 || ids[0] != conv.Id {
 		t.Fatalf("stored policies = %v, want only %s", ids, conv.Id)
+	}
+}
+
+func TestSLAIntegrationPolicyStatsDeferred(t *testing.T) {
+	f := newSLAIntegration(t)
+	p := f.policy(60, 30)
+	untouched := f.policy(120, 30)
+	engine := f.engine
+	ctx := context.Background()
+	read := func(id string) (*header.SLAPolicy, int64) {
+		t.Helper()
+		var raw []byte
+		var written int64
+		if err := f.session.Query("SELECT data,WRITETIME(data) FROM "+testKeyspace+".sla_policies WHERE account_id=? AND id=?", f.account, id).Scan(&raw, &written); err != nil {
+			t.Fatal(err)
+		}
+		policy := &header.SLAPolicy{}
+		if err := proto.Unmarshal(raw, policy); err != nil {
+			t.Fatal(err)
+		}
+		return policy, written
+	}
+	_, originalWrite := read(untouched.Id)
+	for i := 0; i < 3; i++ {
+		if err := engine.updatePolicyStats(ctx, f.account, "conversation", []Event{{Type: Breached, PolicyID: p.Id, At: slaIntegrationStart}}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stored, _ := read(p.Id)
+	cached, err := engine.ReadPolicy(ctx, f.account, "conversation", p.Id)
+	if err != nil || stored.NumBreaches != 0 || cached.GetNumBreaches() != 3 {
+		t.Fatalf("stats must change only in cache before flush: stored=%v cached=%v err=%v", stored, cached, err)
+	}
+	engine.flushPolicyStats(ctx)
+	stored, written := read(p.Id)
+	_, untouchedWrite := read(untouched.Id)
+	if stored.NumBreaches != 3 || untouchedWrite != originalWrite {
+		t.Fatal("flush must persist only changed policies")
+	}
+	engine.flushPolicyStats(ctx)
+	_, repeatedWrite := read(p.Id)
+	if repeatedWrite != written {
+		t.Fatal("idle flush rewrote unchanged statistics")
+	}
+	// A failed flush must not trigger automatic retries or fail SLA processing.
+	if err := engine.updatePolicyStats(ctx, f.account, "conversation", []Event{{Type: Breached, PolicyID: p.Id}}, false); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	engine.flushPolicyStats(cancelled)
+	engine.flushPolicyStats(ctx)
+	stored, _ = read(p.Id)
+	cached, err = engine.ReadPolicy(ctx, f.account, "conversation", p.Id)
+	if err != nil || stored.NumBreaches != 3 || cached.GetNumBreaches() != 4 {
+		t.Fatal("failed statistics flush must be dropped while keeping cache")
+	}
+	// A queued flush cannot resurrect an explicitly deleted policy.
+	if err := engine.updatePolicyStats(ctx, f.account, "conversation", []Event{{Type: Breached, PolicyID: p.Id}}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.DeletePolicy(ctx, f.account, "conversation", p.Id); err != nil {
+		t.Fatal(err)
+	}
+	engine.flushPolicyStats(ctx)
+	var raw []byte
+	if err := f.session.Query("SELECT data FROM "+testKeyspace+".sla_policies WHERE account_id=? AND id=?", f.account, p.Id).Scan(&raw); err != gocql.ErrNotFound {
+		t.Fatalf("deleted policy recreated: %v", err)
 	}
 }
