@@ -1083,6 +1083,26 @@ func compactConversationSLAEvent(ev *header.Event) *header.Event {
 	return out
 }
 
+// slaStoredConversation returns the conversation snapshot kept in a stored SLA
+// event: SLA projection, eligibility, matching and member clocks stay; content
+// SLA never reads (custom fields, ratings, analysis, media, routing) is dropped
+// so long-lived conversations do not grow their event partition with copies.
+func slaStoredConversation(c *header.Conversation) *header.Conversation {
+	if c == nil {
+		return nil
+	}
+	out := proto.Clone(c).(*header.Conversation)
+	out.Ctx, out.LastMessageSent, out.LastInternalMessageSent, out.MatchedEvent, out.CallRequest = nil, nil, nil, nil, nil
+	out.Fields, out.Ratings, out.Rating, out.Analysis, out.Ticket, out.Error = nil, nil, nil, nil, nil, nil
+	out.GoogleReview, out.YoutubeVideo, out.AirbnbBooking, out.TiktokVideo, out.FormSubmission = nil, nil, nil, nil, nil
+	out.AssignedTo, out.ReassignedTo, out.TrafficUtm, out.Referrer = nil, nil, nil, nil
+	out.AssociatedTickets, out.AssociatedConversations = nil, nil
+	for _, m := range out.Members {
+		m.Ctx, m.InvitedBy = nil, nil
+	}
+	return out
+}
+
 func slaMemberSentAt(m *header.ConversationMember) int64 {
 	at := m.GetLastSentEventTime()
 	if at == 0 {
@@ -1113,10 +1133,14 @@ func replayConversation(records []Event) State {
 		d.Conversation = slaCloneConversation(r.Conversation)
 		d.InputRevision = max(d.InputRevision, r.Revision)
 		d.EvaluatedAt = max(d.EvaluatedAt, r.RecordedAt)
+		// Started events of a running application keep only the fingerprint;
+		// the snapshot and calendar come from the event that pinned them.
+		if r.Type == Started && r.Fingerprint != "" {
+			d.MatchFingerprint = r.Fingerprint
+		}
 		if r.Type == Started && r.PolicySnapshot != nil {
 			d.PolicySnapshot = cloneSLAPolicy(r.PolicySnapshot)
 			d.Timezone, d.BusinessHours = r.Timezone, r.BusinessHours
-			d.MatchFingerprint = r.Fingerprint
 		}
 		if r.Target != nil {
 			target := *r.Target

@@ -2,11 +2,11 @@ package slalib
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/gocql/gocql"
 	"github.com/subiz/acclient/v2"
@@ -103,6 +103,25 @@ func (s *Engine) loadAccountPolicies(ctx context.Context, account string) ([]*he
 	s.policies[account] = policies
 	s.mu.Unlock()
 	return policies, nil
+}
+
+// hasPolicies reports whether the account has policies of the object type.
+// It reads only the policy cache (one query on first use), never sla_jobs:
+// accounts without SLA cause no job writes, recovery scans or evaluations.
+func (s *Engine) hasPolicies(ctx context.Context, account, typ string) (bool, error) {
+	if account == "" {
+		return false, fmt.Errorf("slalib: missing account")
+	}
+	policies, err := s.loadAccountPolicies(ctx, account)
+	if err != nil {
+		return false, err
+	}
+	for _, p := range policies {
+		if p.GetRecordType() == typ {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // loadPolicies returns copies of the account's policies of one object type in
@@ -354,7 +373,7 @@ func (s *Engine) createPolicy(ctx context.Context, in *header.SLAPolicy) (*heade
 		newID = acclient.NewID2
 	}
 	p.Id = "sla" + strconv.FormatInt(newID(p.AccountId, "sla-policy"), 10)
-	p.Created = time.Now().UnixMilli()
+	p.Created = s.now()
 	p.Updated = p.Created
 	p.CreatedBy = header.FromGrpcCtx(ctx).GetCredential().GetIssuer()
 	p.UpdatedBy = p.CreatedBy
@@ -407,7 +426,7 @@ func (s *Engine) updatePolicy(ctx context.Context, in *header.SLAPolicy, fields 
 	p.Created = current.Created
 	p.CreatedBy = current.CreatedBy
 	p.RecordType = current.RecordType
-	p.Updated = time.Now().UnixMilli()
+	p.Updated = s.now()
 	p.UpdatedBy = header.FromGrpcCtx(ctx).GetCredential().GetIssuer()
 	normalizeSLAPolicy(p)
 	dom, err := s.domain(p.RecordType)
@@ -456,7 +475,7 @@ func (s *Engine) deletePolicy(ctx context.Context, account, typ, id string) erro
 	if removed == nil {
 		return log.EMissing(id, "SLA policy")
 	}
-	compactSLAPolicyRanks(remaining, time.Now().UnixMilli(), header.FromGrpcCtx(ctx).GetCredential().GetIssuer())
+	compactSLAPolicyRanks(remaining, s.now(), header.FromGrpcCtx(ctx).GetCredential().GetIssuer())
 	d = remaining
 	err = s.commitPolicies(ctx, account, typ, d)
 	if err != nil {
@@ -488,11 +507,21 @@ func normalizeSLAPolicy(policy *header.SLAPolicy) {
 	}
 }
 
+// slaPolicyLimit is the largest JSON-encoded policy, leaving room in the
+// 32 KiB SLA event for the object snapshot.
+const slaPolicyLimit = 16 * 1024
+
 // validateSLAPolicy checks the domain rules first, then the settings common
 // to every object type.
 func validateSLAPolicy(dom Domain, accid string, policy *header.SLAPolicy) error {
 	if err := dom.ValidatePolicy(accid, policy); err != nil {
 		return err
+	}
+	// Every application start stores the policy snapshot in an SLA event,
+	// which is capped at 32 KiB with the object snapshot. Reject oversized
+	// policies when saved instead of failing every evaluation later.
+	if raw, err := json.Marshal(policy); err != nil || len(raw) > slaPolicyLimit {
+		return log.EInvalidInput(err, []string{"policy"}, fmt.Sprintf("SLA policy exceeds %d KiB", slaPolicyLimit/1024), log.M{"account_id": accid})
 	}
 	for _, duration := range []int64{policy.GetFirstContactDueSec(), policy.GetContactIntervalSec(), policy.GetMaxDurationSec()} {
 		if duration > 10*366*86400 {

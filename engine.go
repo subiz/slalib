@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"sync"
 	"time"
 
@@ -21,12 +22,17 @@ import (
 // operations require successful initialization; they never discover or load
 // other accounts implicitly. Engine must not be copied after first use.
 type Engine struct {
-	ctx              context.Context
-	session          *gocql.Session
-	keyspace         string
-	adapter          Adapter
-	domains          map[string]Domain
-	eventTasks       sync.WaitGroup
+	ctx      context.Context
+	session  *gocql.Session
+	keyspace string
+	adapter  Adapter
+	domains  map[string]Domain
+	// Asynchronous tasks (deliveries, wakeup cleanup). A counter rather than a
+	// WaitGroup: Wait must be safe while new tasks keep starting.
+	taskMu           sync.Mutex
+	taskIdle         *sync.Cond
+	tasks            int
+	failures         map[slaRow]int                 // consecutive worker failures per object, guarded by mu
 	deliveries       map[slaRow]*slaPendingDelivery // guarded by mu
 	mu               sync.Mutex
 	accounts         map[string]bool
@@ -49,7 +55,7 @@ type Engine struct {
 // Options configure an Engine. Keyspace and Adapter are required.
 type Options struct {
 	// Session is the Cassandra session holding the keyspace's sla_jobs and
-	// sla_policies tables (see Schema). The caller retains ownership. A nil
+	// sla_policies tables (CQL in the README). The caller retains ownership. A nil
 	// session keeps jobs and policies in memory only (tests).
 	Session  *gocql.Session
 	Keyspace string
@@ -172,6 +178,9 @@ func (s *Engine) run(ctx context.Context) error {
 // Apply evaluates the supplied object using events fetched through ReadObjectEvents.
 // It reads all business and SLA events and uses the engine clock.
 // It never reloads the supplied object or asks callers to classify SLA actions.
+// Accounts without policies of the object's type are skipped: nothing is read
+// beyond the cached policies, nothing is written, and an application left by a
+// deleted last policy is not finished.
 // Object must have a positive business Revision and matching identity/payload.
 // Persist source business changes/events before calling; do not mutate the object
 // until this returns. Missing history is an error, not an empty event list.
@@ -195,6 +204,81 @@ func (s *Engine) ApplyAt(ctx context.Context, object Object, now int64) error {
 
 func (s *Engine) applyAt(ctx context.Context, object Object, now int64) error {
 	return s.apply(ctx, object, now)
+}
+
+// Wait blocks until the asynchronous work started so far finishes: SLA event
+// deliveries and wakeup cleanups. Call it on shutdown after cancelling the
+// service context (then FlushPolicyStats), and in tests before asserting.
+func (s *Engine) Wait() {
+	s.taskMu.Lock()
+	defer s.taskMu.Unlock()
+	for s.tasks > 0 {
+		s.taskIdle.Wait()
+	}
+}
+
+// goTask runs f asynchronously as a task Wait waits for.
+func (s *Engine) goTask(f func()) {
+	s.taskMu.Lock()
+	s.tasks++
+	s.taskMu.Unlock()
+	go func() {
+		defer func() {
+			s.taskMu.Lock()
+			s.tasks--
+			if s.tasks == 0 {
+				s.taskIdle.Broadcast()
+			}
+			s.taskMu.Unlock()
+		}()
+		f()
+	}()
+}
+
+// FlushPolicyStats writes the policy statistics changed since the last flush.
+// Workers flush every 10 seconds; call it on shutdown to keep the last ones.
+func (s *Engine) FlushPolicyStats(ctx context.Context) {
+	s.flushPolicyStats(ctx)
+}
+
+// Recover loads the account's job buckets that became due (the current and
+// next hour) and drops expired cached jobs. An unreadable bucket is skipped
+// and tracked as sla-db-bug, never retried. Workers call it every 30 seconds;
+// engines built with Options.NoWorkers call it themselves.
+func (s *Engine) Recover(ctx context.Context, account string) error {
+	if err := s.requireAccount(account); err != nil {
+		return err
+	}
+	return s.recoverAccount(ctx, account)
+}
+
+// Wakeup is a scheduled recomputation of one object.
+type Wakeup struct {
+	ObjectType, ObjectID string
+	Due                  int64 // Unix ms.
+	Hour                 int64 // sla_jobs partition hour (Due / 3600000).
+	ID                   string
+}
+
+// Wakeups lists the account's wakeups held in memory: due and current/next
+// hour jobs. Later jobs stay only in sla_jobs until their hour is loaded.
+// Intended for diagnostics and tests.
+func (s *Engine) Wakeups(account string) []Wakeup {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Wakeup
+	for row := range s.accountRows[account] {
+		for _, j := range s.jobsOf(row) {
+			out = append(out, Wakeup{ObjectType: j.ObjectType, ObjectID: j.ObjectID, Due: j.Due, Hour: j.Hour, ID: j.ID})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Due != out[j].Due {
+			return out[i].Due < out[j].Due
+		}
+		return out[i].ObjectID+out[i].ID < out[j].ObjectID+out[j].ID
+	})
+	return out
 }
 
 // RunDue evaluates one object now and consumes its due jobs, exactly as a
@@ -262,7 +346,9 @@ func buildSLALib(ctx context.Context, session *gocql.Session, keyspace string, a
 		wake:             make(chan struct{}, 1),
 		account:          acclientAccountForSLA,
 		now:              func() int64 { return time.Now().UnixMilli() },
+		failures:         map[slaRow]int{},
 	}
+	s.taskIdle = sync.NewCond(&s.taskMu)
 	return s
 }
 
@@ -290,8 +376,8 @@ func (s *Engine) initAccount(account string) error {
 	if _, err := s.loadAccountPolicies(s.ctx, account); err != nil {
 		return err
 	}
-	// One unreadable bucket (e.g. tombstone overflow) must not block every
-	// business write. Unloaded buckets are retried by the 30s recovery tick.
+	// Recovery skips unreadable buckets (e.g. tombstone overflow) and only
+	// fails on shutdown; neither blocks business writes.
 	if err := s.recoverAccount(s.ctx, account); err != nil {
 		log.Err(account, err, "SLA recovery")
 	}
@@ -299,11 +385,6 @@ func (s *Engine) initAccount(account string) error {
 	s.accounts[account] = true
 	s.mu.Unlock()
 	return nil
-}
-
-func (s *Engine) loadEvaluation(ctx context.Context, row slaRow) (State, bool, error) {
-	d, records, err := s.evaluateHistory(ctx, row)
-	return d, len(records) > 0, err
 }
 
 func (s *Engine) evaluateHistory(ctx context.Context, row slaRow) (State, []Event, error) {
@@ -345,8 +426,15 @@ func validateSLAPayload(value any) error {
 	return nil
 }
 
+// slaSnapshotRefresh is how old the last stored policy snapshot may get before
+// a started event stores it again. Started events expire after 90 days, so a
+// long-running application keeps a retained snapshot.
+const slaSnapshotRefresh = 60 * 24 * time.Hour
+
 // commitEvaluation records a wakeup before handing transitions to the service.
-func (s *Engine) commitEvaluation(ctx context.Context, row slaRow, d State, events []Event) error {
+// With pin, started events carry the policy snapshot and calendar; otherwise
+// the snapshot already retained in history stays authoritative.
+func (s *Engine) commitEvaluation(ctx context.Context, row slaRow, d State, events []Event, pin bool) error {
 	if err := validateSLAPayload(d); err != nil {
 		return err
 	}
@@ -360,15 +448,20 @@ func (s *Engine) commitEvaluation(ctx context.Context, row slaRow, d State, even
 		}
 		r.Revision = d.InputRevision
 		if e.Type == Started {
-			r.PolicySnapshot = cloneSLAPolicy(d.PolicySnapshot)
-			r.Timezone, r.BusinessHours = d.Timezone, d.BusinessHours
 			r.Fingerprint = d.MatchFingerprint
+			if pin {
+				r.PolicySnapshot = cloneSLAPolicy(d.PolicySnapshot)
+				r.Timezone, r.BusinessHours = d.Timezone, d.BusinessHours
+			}
 		}
 		b, err := json.Marshal(r)
 		if err != nil {
 			return err
 		}
-		if len(b) > 32*1024 {
+		// Measure the form RecordEvent stores, not the delivered snapshot.
+		stored := r
+		stored.Conversation = slaStoredConversation(r.Conversation)
+		if raw, err := json.Marshal(stored); err != nil || len(raw) > 32*1024 {
 			return fmt.Errorf("slalib: event %s exceeds 32 KiB", r.ID)
 		}
 		// Detach nested snapshots before the asynchronous callback owns them.
@@ -392,9 +485,7 @@ func (s *Engine) commitEvaluation(ctx context.Context, row slaRow, d State, even
 		if delivery, _ := ctx.Value(slaDeliveryKey).(*slaDelivery); delivery != nil {
 			delivery.pending = pending
 		}
-		s.eventTasks.Add(1)
-		go func() {
-			defer s.eventTasks.Done()
+		s.goTask(func() {
 			defer func() {
 				s.mu.Lock()
 				delete(s.deliveries, row)
@@ -408,7 +499,7 @@ func (s *Engine) commitEvaluation(ctx context.Context, row slaRow, d State, even
 					return
 				}
 			}
-		}()
+		})
 	}
 	return s.enqueue(ctx, row, d.NextCheck)
 }
@@ -453,11 +544,18 @@ func (s *Engine) runWorkers(ctx context.Context) error {
 					return
 				case row := <-queue:
 					workCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-					err := s.process(workCtx, row, time.Now().UnixMilli())
+					now := time.Now().UnixMilli()
+					err := s.process(workCtx, row, now)
 					cancel()
-					if err != nil && ctx.Err() == nil {
+					if err == nil {
+						s.mu.Lock()
+						delete(s.failures, row)
+						s.mu.Unlock()
+					} else if ctx.Err() == nil {
 						log.Err(row.Account, err, "SLA recompute", row.ID)
-						s.schedule(row, time.Now().UnixMilli()+5000)
+						if due, ok := s.retryAfterFailure(row, now); ok {
+							s.schedule(row, due)
+						}
 					}
 					s.mu.Lock()
 					delete(s.running, row)
@@ -541,19 +639,18 @@ func (s *Engine) domain(typ string) (Domain, error) {
 }
 
 // CanSkipRefresh is the read-side equivalent of Apply's no-SLA fast path: it
-// reports that refreshing the object cannot change anything. Only a
-// successfully initialized, known policy cache can prove there is no work;
-// policy edits are visible immediately under the same mutex. The object needs
-// its identity and payload; it is not retained.
+// reports that refreshing the object cannot change anything because the
+// account has no policy of the object's type. Only a loaded policy cache can
+// prove there is no work; policy edits are visible immediately under the same
+// mutex. It never reads Cassandra. The object is not retained.
 func (s *Engine) CanSkipRefresh(o Object) bool {
-	dom, err := s.domain(o.Type)
-	if err != nil || dom.HasProjection(o) {
+	if _, err := s.domain(o.Type); err != nil {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	policies, loaded := s.policies[o.AccountID]
-	if !s.accounts[o.AccountID] || !loaded {
+	if !loaded {
 		return false
 	}
 	for _, p := range policies {
@@ -565,11 +662,14 @@ func (s *Engine) CanSkipRefresh(o Object) bool {
 }
 
 func (s *Engine) apply(ctx context.Context, o Object, now int64) error {
-	if err := s.requireAccount(o.AccountID); err != nil {
-		return err
-	}
 	dom, err := s.domain(o.Type)
 	if err != nil {
+		return err
+	}
+	if has, err := s.hasPolicies(ctx, o.AccountID, o.Type); err != nil || !has {
+		return err
+	}
+	if err := s.requireAccount(o.AccountID); err != nil {
 		return err
 	}
 	if o.ID == "" || o.Revision <= 0 || now <= 0 {
@@ -600,9 +700,8 @@ func (s *Engine) apply(ctx context.Context, o Object, now int64) error {
 		unlock()
 		return err
 	}
-	// Accounts without policies have nothing to evaluate unless the object
-	// still carries a previous SLA application (its policy may be deleted).
-	if len(policies) == 0 && !dom.HasProjection(o) {
+	// The last policy may have been deleted after the check above.
+	if len(policies) == 0 {
 		unlock()
 		return nil
 	}
@@ -655,13 +754,24 @@ func (s *Engine) applyState(ctx context.Context, dom Domain, row slaRow, o Objec
 	if err != nil {
 		return nil, err
 	}
-	if err := s.commitEvaluation(ctx, row, d, events); err != nil {
+	if err := s.commitEvaluation(ctx, row, d, events, newApplication || slaSnapshotStale(records, now)); err != nil {
 		return nil, err
 	}
 	if err := s.updatePolicyStats(ctx, o.AccountID, o.Type, events, newApplication); err != nil {
 		log.Err(o.AccountID, err, "SLA policy statistics", o.ID)
 	}
 	return &d, nil
+}
+
+// slaSnapshotStale reports that history retains no policy snapshot recorded
+// within slaSnapshotRefresh of now.
+func slaSnapshotStale(records []Event, now int64) bool {
+	for _, r := range records {
+		if r.Type == Started && r.PolicySnapshot != nil && r.RecordedAt >= now-slaSnapshotRefresh.Milliseconds() {
+			return false
+		}
+	}
+	return true
 }
 
 type slaContextKey int
@@ -724,6 +834,9 @@ func (s *Engine) MarkChanged(ctx context.Context, account, objectType, id string
 	if _, err := s.domain(objectType); err != nil {
 		return err
 	}
+	if has, err := s.hasPolicies(ctx, account, objectType); err != nil || !has {
+		return err
+	}
 	if err := s.initAccount(account); err != nil {
 		return err
 	}
@@ -735,9 +848,14 @@ func (s *Engine) MarkChanged(ctx context.Context, account, objectType, id string
 // wakeup is consumed in the background, so the worker does not recompute the
 // same change a second time. Transitions, failures and in-flight deliveries
 // leave the wakeup to the worker, which reevaluates after delivery.
+// Accounts without policies of the object's type are skipped before any
+// sla_jobs write or account initialization.
 // Object Revision must be at least changedAt.
 func (s *Engine) ApplyChange(ctx context.Context, o Object, changedAt int64) error {
 	if _, err := s.domain(o.Type); err != nil {
+		return err
+	}
+	if has, err := s.hasPolicies(ctx, o.AccountID, o.Type); err != nil || !has {
 		return err
 	}
 	if err := s.initAccount(o.AccountID); err != nil {
@@ -766,15 +884,13 @@ func (s *Engine) ApplyChange(ctx context.Context, o Object, changedAt int64) err
 		s.scheduleEarlier(row, now)
 		return nil
 	}
-	s.eventTasks.Add(1)
-	go func() {
-		defer s.eventTasks.Done()
+	s.goTask(func() {
 		defer s.releaseJobs(consumed)
 		if err := s.finishJobs(context.WithoutCancel(ctx), row, consumed); err != nil {
 			log.Err(row.Account, err, "SLA finish wakeup", row.ID)
 			s.scheduleEarlier(row, now)
 		}
-	}()
+	})
 	return nil
 }
 

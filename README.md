@@ -12,15 +12,11 @@ sharding and Cassandra keyspace. Full documentation: `go doc github.com/subiz/sl
 
 ## Setup
 
-Create the tables in the service keyspace (`slalib.Schema(keyspace)` returns the CQL):
+Create the tables in the service keyspace:
 
 ```sql
-CREATE TABLE IF NOT EXISTS <ks>.sla_jobs (account_id text, hour bigint, id text, data blob,
-  PRIMARY KEY ((account_id, hour), id))
-  WITH gc_grace_seconds = 10800
-  AND compaction = {'class': 'LeveledCompactionStrategy', 'unchecked_tombstone_compaction': 'true', 'tombstone_threshold': '0.1'};
-CREATE TABLE IF NOT EXISTS <ks>.sla_policies (account_id text, id text, data blob,
-  PRIMARY KEY (account_id, id));
+CREATE TABLE IF NOT EXISTS <ks>.sla_jobs (account_id text, hour bigint, id text, data blob, PRIMARY KEY ((account_id, hour), id)) WITH gc_grace_seconds = 10800 AND compaction = {'class': 'LeveledCompactionStrategy', 'unchecked_tombstone_compaction': 'true', 'tombstone_threshold': '0.1', 'tombstone_compaction_interval': '10800'};
+CREATE TABLE IF NOT EXISTS <ks>.sla_policies (account_id text, id text, data blob, PRIMARY KEY (account_id, id));
 ```
 
 ## Usage

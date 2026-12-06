@@ -12,7 +12,7 @@ Domain. ConversationDomain is built in; other services register their own.
 Usage
 
 	engine := slalib.New(serviceCtx, slalib.Options{
-		Session:  session,           // keyspace must contain Schema(keyspace)
+		Session:  session,           // keyspace must contain the README tables
 		Keyspace: "convo",
 		Adapter: slalib.Adapter{
 			ReadObject:       readObject,       // latest object, nil if deleted
@@ -37,7 +37,7 @@ event codec RecordEvent/ReadRecord are shared by all domains.
 
 # Thiết kế
 
-SLA dùng hai bảng trong keyspace của service (xem Schema):
+SLA dùng hai bảng trong keyspace của service (CQL trong README):
 
 	sla_jobs (account_id text, hour bigint, id text, data blob,
 	          PRIMARY KEY ((account_id, hour), id))
@@ -56,8 +56,9 @@ thành công chỉ xóa các job đã lấy đầu lượt, lỗi giữ job đ�
 Cold start nạp job quá hạn trong 24 giờ, giờ hiện tại và giờ kế tiếp:
 26 bucket theo partition key (account_id, hour), mỗi SELECT phân trang 100 rows.
 Job có Due cũ hơn đúng 24 giờ bị bỏ qua, kể cả trong bucket biên.
-Mỗi bucket chỉ scan thành công một lần trong mỗi engine; sang giờ nạp thêm
-bucket kế tiếp. Job đã nạp nhưng chưa xử lý xong được giữ để retry.
+Mỗi bucket chỉ scan một lần trong mỗi engine; sang giờ nạp thêm bucket kế
+tiếp. Bucket đọc lỗi (ví dụ quá nhiều tombstone) bị bỏ qua, không retry, và
+được báo bằng log.Track "sla-db-bug": SLA là phụ, không được đè tải Cassandra. Job đã nạp nhưng chưa xử lý xong được giữ để retry.
 Job ngoài cửa sổ chỉ lưu DB tới lúc được nạp.
 
 sla_policies lưu mỗi policy một row: id là policy ID, data là protobuf
@@ -67,9 +68,18 @@ Lỗi ghi được bỏ qua, không retry riêng. Thống kê chấp nhận drif
 không có row thống kê theo object.
 Policy được cache trong memory theo account sau lần đọc đầu (mọi type); ghi
 policy của một type chỉ thay policy của type đó, cập nhật cache ngay. Mỗi engine mới nạp lại cache từ Cassandra.
+Account không có policy của loại object thì engine không làm gì: không ghi
+job, không init/recovery, không đọc events (chỉ một query sla_policies lần
+đầu, sau đó dùng cache). Application còn dở khi xóa policy cuối cùng sẽ không
+được kết thúc.
+
 Events của service là lịch sử SLA (ví dụ conversation dùng convo.events với
 PRIMARY KEY ((account_id, convo_id), event_id)). Metadata trong event giữ
-revision và policy/calendar đã chọn để tái dựng kết quả tính toán.
+revision và fingerprint; snapshot policy/calendar chỉ lưu ở event started bắt
+đầu application (hoặc khi bản cũ đã quá 60 ngày, trước TTL 90 ngày), để
+partition events của conversation sống lâu không phình theo số lượt khách
+nhắn. Conversation lưu trong event bỏ các field SLA không đọc (fields, ratings,
+analysis, media, routing...). Policy tối đa 16 KiB (JSON).
 Breach được giữ lâu dài; event chẩn đoán có TTL 90 ngày từ RecordedAt.
 
 Apply(ctx, object) tự đọc đủ events, dùng clock của engine và không đọc lại

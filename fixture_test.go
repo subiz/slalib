@@ -54,7 +54,12 @@ func newSLAIntegration(t *testing.T, observers ...gocql.QueryObserver) *slaInteg
 	}
 	f := &slaIntegration{t: t, session: s, account: "ac_slalib_" + idgen.NewEventID(), jobHours: map[int64]bool{}}
 	t.Cleanup(func() { f.cleanup(); s.Close() })
-	stmts := append([]string{`CREATE KEYSPACE IF NOT EXISTS ` + testKeyspace + ` WITH replication = {'class':'SimpleStrategy','replication_factor':1}`}, Schema(testKeyspace)...)
+	// Same tables as the README setup.
+	stmts := []string{
+		`CREATE KEYSPACE IF NOT EXISTS ` + testKeyspace + ` WITH replication = {'class':'SimpleStrategy','replication_factor':1}`,
+		`CREATE TABLE IF NOT EXISTS ` + testKeyspace + `.sla_jobs (account_id text, hour bigint, id text, data blob, PRIMARY KEY ((account_id, hour), id)) WITH gc_grace_seconds = 10800 AND compaction = {'class': 'LeveledCompactionStrategy', 'unchecked_tombstone_compaction': 'true', 'tombstone_threshold': '0.1', 'tombstone_compaction_interval': '10800'}`,
+		`CREATE TABLE IF NOT EXISTS ` + testKeyspace + `.sla_policies (account_id text, id text, data blob, PRIMARY KEY (account_id, id))`,
+	}
 	for _, q := range stmts {
 		if err := s.Query(q).Exec(); err != nil {
 			t.Fatal(err)
@@ -74,7 +79,7 @@ func newSLAIntegration(t *testing.T, observers ...gocql.QueryObserver) *slaInteg
 func (f *slaIntegration) restart() {
 	f.t.Helper()
 	if f.engine != nil {
-		f.engine.eventTasks.Wait()
+		f.engine.Wait()
 		for _, job := range f.engine.jobs {
 			f.jobHours[job.Hour] = true
 		}
@@ -93,7 +98,7 @@ func (f *slaIntegration) restart() {
 
 func (f *slaIntegration) cleanup() {
 	if f.engine != nil {
-		f.engine.eventTasks.Wait()
+		f.engine.Wait()
 		for _, job := range f.engine.jobs {
 			f.jobHours[job.Hour] = true
 		}
@@ -115,6 +120,9 @@ func (f *slaIntegration) ctx() context.Context {
 // policy creates a website conversation policy created a day before the test start.
 func (f *slaIntegration) policy(first, next int64) *header.SLAPolicy {
 	f.t.Helper()
+	now := f.now.Load()
+	f.now.Store(slaIntegrationStart - 86400000)
+	defer f.now.Store(now)
 	p, err := f.engine.CreatePolicy(f.ctx(), &header.SLAPolicy{AccountId: f.account, RecordType: "conversation", Name: "support", Action: "set", FirstContactDueSec: first, ContactIntervalSec: next, ConvoConditions: slaTestChannelFilter("website")})
 	if err != nil {
 		f.t.Fatal(err)

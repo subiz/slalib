@@ -173,6 +173,8 @@ func TestConversationLifecycleThroughPublicAPI(t *testing.T) {
 	ctx := context.Background()
 	c := slaTestConversation()
 	engine.InitAccount(c.AccountId)
+	// Policies apply only to conversations created after them.
+	now = slaTestNow - 1
 	if _, err := engine.CreatePolicy(policyCtx(c.AccountId), &header.SLAPolicy{AccountId: c.AccountId, RecordType: "conversation", Name: "support", FirstContactDueSec: 60, ContactIntervalSec: 60, ConvoConditions: slaTestChannelFilter("website")}); err != nil {
 		t.Fatal(err)
 	}
@@ -193,12 +195,12 @@ func TestConversationLifecycleThroughPublicAPI(t *testing.T) {
 		if err := engine.ApplyChange(ctx, o, at); err != nil {
 			t.Fatal(err)
 		}
-		engine.eventTasks.Wait()
+		engine.Wait()
 		// Transitions leave the wakeup to the worker for the post-delivery pass.
 		if err := engine.RunDue(ctx, c.AccountId, "conversation", c.Id, at); err != nil {
 			t.Fatal(err)
 		}
-		engine.eventTasks.Wait()
+		engine.Wait()
 	}
 	write(slaTestNow, slaTestMessage("customer", "user", slaTestNow), func(c *header.Conversation) { c.UnrepliedAt = slaTestNow })
 	h.mu.Lock()
@@ -212,7 +214,7 @@ func TestConversationLifecycleThroughPublicAPI(t *testing.T) {
 	if err := engine.RunDue(ctx, c.AccountId, "conversation", c.Id, now); err != nil {
 		t.Fatal(err)
 	}
-	engine.eventTasks.Wait()
+	engine.Wait()
 	h.mu.Lock()
 	breaches := h.conversations[c.Id].SlaBreachCount
 	h.mu.Unlock()
@@ -291,12 +293,12 @@ func TestCustomDomainSharesEngine(t *testing.T) {
 	if err := engine.ApplyChange(ctx, o, now); err != nil {
 		t.Fatal(err)
 	}
-	engine.eventTasks.Wait()
+	engine.Wait()
 	now += 60000
 	if err := engine.RunDue(ctx, account, "ticket", "tk1", now); err != nil {
 		t.Fatal(err)
 	}
-	engine.eventTasks.Wait()
+	engine.Wait()
 	if got := fmt.Sprint(h.types()); got != fmt.Sprint([]EventType{Started, Breached}) {
 		t.Fatalf("ticket events = %s", got)
 	}
@@ -334,5 +336,101 @@ func TestCustomDomainSharesEngine(t *testing.T) {
 	tickets, err = engine.ListPolicies(ctx, account, "ticket")
 	if err != nil || len(tickets) != 1 || tickets[0].Id != tp.Id {
 		t.Fatalf("ticket policies after conversation delete = %v, %v", tickets, err)
+	}
+}
+
+func TestApplyChangeConsumesWakeupWithoutTransition(t *testing.T) {
+	h := newMemHost()
+	now := slaTestNow
+	engine := newMemEngine(h, &now)
+	c := slaTestConversation()
+	row := slaObjectRow(Object{AccountID: c.AccountId, Type: "conversation", ID: c.Id})
+	engine.InitAccount(c.AccountId)
+	// A policy that does not match: evaluation emits nothing.
+	if _, err := engine.CreatePolicy(policyCtx(c.AccountId), &header.SLAPolicy{AccountId: c.AccountId, RecordType: "conversation", Name: "email", FirstContactDueSec: 60, ConvoConditions: slaTestChannelFilter("email")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.ApplyChange(context.Background(), Object{AccountID: c.AccountId, Type: "conversation", ID: c.Id, Revision: now, Conversation: c}, now); err != nil {
+		t.Fatal(err)
+	}
+	engine.Wait()
+	if w := engine.Wakeups(c.AccountId); len(w) != 0 {
+		t.Fatalf("wakeup not consumed: %v", w)
+	}
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	if len(engine.rowJobs) != 0 || len(engine.accountRows) != 0 || len(engine.processingJobs) != 0 {
+		t.Fatalf("indexes not cleaned: %v %v %v", engine.rowJobs, engine.accountRows, engine.processingJobs)
+	}
+	if _, ok := engine.pending[row]; ok {
+		t.Fatal("worker was scheduled to recompute an evaluated change")
+	}
+}
+
+func TestApplyChangeFailureLeavesWakeupToWorker(t *testing.T) {
+	h := newMemHost()
+	now := slaTestNow
+	engine := newMemEngine(h, &now)
+	c := slaTestConversation()
+	row := slaObjectRow(Object{AccountID: c.AccountId, Type: "conversation", ID: c.Id})
+	engine.InitAccount(c.AccountId)
+	if _, err := engine.CreatePolicy(policyCtx(c.AccountId), &header.SLAPolicy{AccountId: c.AccountId, RecordType: "conversation", Name: "p", FirstContactDueSec: 60, ConvoConditions: slaTestChannelFilter("website")}); err != nil {
+		t.Fatal(err)
+	}
+	// Revision 0 is rejected by Apply after the wakeup is durable.
+	if err := engine.ApplyChange(context.Background(), Object{AccountID: c.AccountId, Type: "conversation", ID: c.Id, Conversation: c}, now); err == nil {
+		t.Fatal("invalid object accepted")
+	}
+	engine.Wait()
+	if w := engine.Wakeups(c.AccountId); len(w) != 1 || w[0].ObjectID != c.Id {
+		t.Fatalf("failed evaluation lost its wakeup: %v", w)
+	}
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	if len(engine.processingJobs) != 0 || engine.pending[row] == 0 {
+		t.Fatalf("wakeup not handed to the worker: pending=%d", engine.pending[row])
+	}
+}
+
+func TestCanSkipRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*Engine, *header.Conversation)
+		skip  bool
+	}{
+		{name: "no policy or application", skip: true},
+		{name: "policy", setup: func(e *Engine, c *header.Conversation) {
+			if _, err := e.CreatePolicy(policyCtx(c.AccountId), &header.SLAPolicy{AccountId: c.AccountId, RecordType: "conversation", Name: "p", ConvoConditions: slaTestChannelFilter("website")}); err != nil {
+				panic(err)
+			}
+		}},
+		{name: "other type policy", skip: true, setup: func(e *Engine, c *header.Conversation) {
+			if _, err := e.CreatePolicy(policyCtx(c.AccountId), &header.SLAPolicy{AccountId: c.AccountId, RecordType: "ticket", Name: "t"}); err != nil {
+				panic(err)
+			}
+		}},
+		// Without a policy, a projection left by a deleted policy is not evaluated.
+		{name: "deleted policy projection", skip: true, setup: func(_ *Engine, c *header.Conversation) { c.SlaPolicyId = "deleted" }},
+		{name: "deadline", skip: true, setup: func(_ *Engine, c *header.Conversation) { c.SlaDueAt = 1 }},
+		{name: "breach count", skip: true, setup: func(_ *Engine, c *header.Conversation) { c.SlaBreachCount = 1 }},
+		{name: "pending event delivery", setup: func(e *Engine, c *header.Conversation) {
+			e.deliveries[slaObjectRow(Object{AccountID: c.AccountId, Type: "conversation", ID: c.Id})] = &slaPendingDelivery{}
+		}},
+		{name: "account not initialized", skip: true, setup: func(e *Engine, c *header.Conversation) { delete(e.accounts, c.AccountId) }},
+		{name: "policies not loaded", setup: func(e *Engine, c *header.Conversation) { delete(e.policies, c.AccountId) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := slaTestNow
+			engine := newMemEngine(newMemHost(), &now, ConversationDomain{}, ticketDomain{})
+			c := slaTestConversation()
+			engine.InitAccount(c.AccountId)
+			if tc.setup != nil {
+				tc.setup(engine, c)
+			}
+			o := Object{AccountID: c.AccountId, Type: "conversation", ID: c.Id, Conversation: c}
+			if got := engine.CanSkipRefresh(o); got != tc.skip {
+				t.Fatalf("CanSkipRefresh = %v, want %v", got, tc.skip)
+			}
+		})
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/subiz/goutils/clock"
 	"github.com/subiz/header"
@@ -14,14 +13,22 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
-// Metadata retained with each event is used to reconstruct the SLA evaluation.
-const slaMetadataKey = "_sla_metadata"
+// MetadataKey is the payload field where RecordEvent keeps the metadata used to
+// reconstruct the SLA evaluation. Hosts strip it from copies sent to clients
+// and must keep it in storage.
+const MetadataKey = "_sla_metadata"
+
+const slaMetadataKey = MetadataKey
 
 // RecordEvent converts a transition into the header.Event the host persists
 // in its event store. Metadata needed to replay the evaluation (revision,
-// policy snapshot, pinned calendar, durations) is kept in the payload under a
-// private key, hidden from clients.
+// policy snapshot, pinned calendar, durations, application time) is kept in
+// the payload under a private key, hidden from clients. The policy snapshot
+// and calendar are kept only on started events that pin them (application
+// start, or a refresh before the previous copy expires). The conversation
+// snapshot drops content SLA never reads.
 func RecordEvent(record Event) (*header.Event, error) {
+	record.Conversation = slaStoredConversation(record.Conversation)
 	event := slaHeaderEvent(record)
 	if record.Target != nil {
 		record.DurationSec, record.RemindSec = record.Target.DurationSec, record.Target.RemindSec
@@ -40,6 +47,10 @@ func RecordEvent(record Event) (*header.Event, error) {
 	}
 	if record.BusinessHours != nil {
 		metadata["BusinessHours"] = record.BusinessHours
+	}
+	if record.AppliedAt != 0 {
+		// Conversation keys also encode it; other domains rely on this field.
+		metadata["AppliedAt"] = record.AppliedAt
 	}
 	raw, err := json.Marshal(metadata)
 	if err != nil {
@@ -67,6 +78,9 @@ func ReadRecord(event *header.Event) (Event, bool, error) {
 		r.BusinessHours = metadata.BusinessHours
 		r.DurationSec, r.RemindSec = metadata.DurationSec, metadata.RemindSec
 		r.Fingerprint = metadata.Fingerprint
+		if metadata.AppliedAt != 0 {
+			r.AppliedAt = metadata.AppliedAt
+		}
 	}
 	if r.Target != nil {
 		r.Target.DurationSec, r.Target.RemindSec = r.DurationSec, r.RemindSec
@@ -95,13 +109,6 @@ func slaRecords(events []*header.Event) ([]Event, error) {
 		return records[i].ID < records[j].ID
 	})
 	return records, nil
-}
-
-func slaEventTTL(r Event) int {
-	if r.Type == Breached {
-		return 0
-	}
-	return int(max(int64(1), min(int64(7776000), r.RecordedAt/1000+7776000-time.Now().Unix())))
 }
 
 // slaNormalizeHistory deduplicates and sorts the history, rejecting events of

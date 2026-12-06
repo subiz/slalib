@@ -27,8 +27,9 @@ type Domain interface {
 	ValidateObject(o Object) error
 
 	// HasProjection reports whether the object still carries SLA fields from a
-	// previous application. Such objects are evaluated even when the account has
-	// no policy of this type left, so deleted policies can still finish targets.
+	// previous application. The engine does not evaluate objects of accounts
+	// without a policy of this type, even with a projection; hosts may use it
+	// to hide or clear a stale projection.
 	HasProjection(o Object) bool
 
 	// ValidateEvent rejects a history event that belongs to another object.
