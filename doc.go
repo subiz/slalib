@@ -17,7 +17,7 @@ Usage
 		Adapter: slalib.Adapter{
 			ReadObject:       readObject,       // latest object, nil if deleted
 			ReadObjectEvents: readObjectEvents, // full history incl. SLA events
-			OnSLAEvent:       onSLAEvent,       // persist RecordEvent(e), update projection
+			OnSLAEvent:       onSLAEvent,       // persist StoredEvent(RecordEvent(e)), publish RecordEvent(e)
 		},
 		Domains: []slalib.Domain{slalib.ConversationDomain{}},
 	})
@@ -78,8 +78,9 @@ PRIMARY KEY ((account_id, convo_id), event_id)). Metadata trong event giữ
 revision và fingerprint; snapshot policy/calendar chỉ lưu ở event started bắt
 đầu application (hoặc khi bản cũ đã quá 60 ngày, trước TTL 90 ngày), để
 partition events của conversation sống lâu không phình theo số lượt khách
-nhắn. Conversation lưu trong event bỏ các field SLA không đọc (fields, ratings,
-analysis, media, routing...). Policy tối đa 16 KiB (JSON).
+nhắn. RecordEvent giữ nguyên snapshot conversation để host publish (workflow
+đọc custom fields); host lưu StoredEvent(ev), bản này bỏ các field SLA không
+đọc (fields, ratings, analysis, media, routing...). Policy tối đa 16 KiB (JSON).
 Event sla_updated không có target: domain phát nó khi lượt tính đổi
 application hoặc projection mà không có transition nào (application chưa có
 target mở, hay gỡ application không còn target mở). Nó mang snapshot object và,

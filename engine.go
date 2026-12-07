@@ -458,7 +458,7 @@ func (s *Engine) commitEvaluation(ctx context.Context, row slaRow, d State, even
 		if err != nil {
 			return err
 		}
-		// Measure the form RecordEvent stores, not the delivered snapshot.
+		// Measure the form StoredEvent persists, not the delivered snapshot.
 		stored := r
 		stored.Conversation = slaStoredConversation(r.Conversation)
 		if raw, err := json.Marshal(stored); err != nil || len(raw) > 32*1024 {

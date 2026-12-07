@@ -329,3 +329,36 @@ func TestConversationHistoryWithUpdatedEvent(t *testing.T) {
 		t.Fatalf("events = %v, want [sla_started]", got)
 	}
 }
+
+// RecordEvent is what hosts publish, so workflows still see custom fields;
+// StoredEvent is the compact form persisted and must replay identically.
+func TestRecordEventPublishesFullSnapshot(t *testing.T) {
+	c := slaTestConversation()
+	c.Fields = []*header.KV{{Key: "workflow", Value: "keep"}}
+	c.Ratings = []*header.Rating{{Rating: 5}}
+	e := Event{ID: "ev1", AccountID: c.AccountId, ObjectType: "conversation", ObjectID: c.Id, Type: Started, PolicyID: "p", Revision: 7,
+		Conversation: c, Target: &TargetState{Key: "k", Kind: "first_response", DueAt: 5000}, RecordedAt: 2000}
+	published, err := RecordEvent(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(published.GetData().GetConversation().GetFields()) != 1 || len(published.GetData().GetConversation().GetRatings()) != 1 {
+		t.Fatalf("published event lost conversation content: %v", published.GetData().GetConversation())
+	}
+	stored := StoredEvent(published)
+	if len(stored.GetData().GetConversation().GetFields()) != 0 || len(stored.GetData().GetConversation().GetRatings()) != 0 {
+		t.Fatalf("stored event kept conversation content: %v", stored.GetData().GetConversation())
+	}
+	if len(published.GetData().GetConversation().GetFields()) != 1 {
+		t.Fatal("StoredEvent mutated its input")
+	}
+	a, okA, errA := ReadRecord(published)
+	b, okB, errB := ReadRecord(stored)
+	if errA != nil || errB != nil || !okA || !okB || a.Revision != b.Revision || a.Target.Key != b.Target.Key || b.Conversation.GetSlaPolicyId() != c.GetSlaPolicyId() {
+		t.Fatalf("stored record differs: %+v vs %+v (%v %v)", a, b, errA, errB)
+	}
+	msg := slaTestMessage("hi", "user", 1000)
+	if StoredEvent(msg) != msg {
+		t.Fatal("non-SLA event must be returned unchanged")
+	}
+}

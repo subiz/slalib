@@ -25,10 +25,10 @@ const slaMetadataKey = MetadataKey
 // policy snapshot, pinned calendar, durations, application time) is kept in
 // the payload under a private key, hidden from clients. The policy snapshot
 // and calendar are kept only on started events that pin them (application
-// start, or a refresh before the previous copy expires). The conversation
-// snapshot drops content SLA never reads.
+// start, or a refresh before the previous copy expires). The event keeps the
+// full object snapshot so hosts can publish it (workflows read custom fields);
+// pass it through StoredEvent before writing it to the event store.
 func RecordEvent(record Event) (*header.Event, error) {
-	record.Conversation = slaStoredConversation(record.Conversation)
 	event := slaHeaderEvent(record)
 	if record.Target != nil {
 		record.DurationSec, record.RemindSec = record.Target.DurationSec, record.Target.RemindSec
@@ -189,6 +189,21 @@ func slaLibraryEvent(ev *header.Event, now int64) Event {
 
 // Conversation's event adapter uses the same wire representation as its legacy
 // SLA timeline. The library itself delivers Event, not service broadcasts.
+// StoredEvent returns the form of ev to persist in the host event store. For
+// an SLA event the conversation snapshot drops content SLA never reads (custom
+// fields, ratings, analysis, media, routing), so long-lived conversations do
+// not grow their event partition with copies; the event published to clients
+// and workflows keeps the full snapshot. Other events are returned unchanged.
+// ev is not modified.
+func StoredEvent(ev *header.Event) *header.Event {
+	if ev == nil || ev.GetData().GetSlaEvent() == nil || !strings.HasPrefix(ev.GetType(), "sla_") || ev.GetData().GetConversation() == nil {
+		return ev
+	}
+	out := proto.Clone(ev).(*header.Event)
+	out.Data.Conversation = slaStoredConversation(out.Data.Conversation)
+	return out
+}
+
 func slaHeaderEvent(e Event) *header.Event {
 	typ := string(e.Type)
 	if e.Type == Completed {

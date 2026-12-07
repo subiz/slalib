@@ -28,7 +28,7 @@ engine := slalib.New(serviceCtx, slalib.Options{
 	Adapter: slalib.Adapter{
 		ReadObject:       readObject,       // latest object; nil, nil when deleted
 		ReadObjectEvents: readObjectEvents, // full history, including SLA events
-		OnSLAEvent:       onSLAEvent,       // persist slalib.RecordEvent(e), update projection
+		OnSLAEvent:       onSLAEvent,       // ev := slalib.RecordEvent(e); persist slalib.StoredEvent(ev), publish ev
 	},
 	Domains: []slalib.Domain{slalib.ConversationDomain{}},
 })
@@ -58,7 +58,8 @@ Policy CRUD (`CreatePolicy`, `UpdatePolicy`, `DeletePolicy`, `ListPolicies`,
    last policy.
 
 Shared helpers: `AddBusinessTime`, `NextBusinessTime` (business calendar),
-`RecordEvent`, `ReadRecord` (SLA event codec).
+`RecordEvent`, `StoredEvent`, `ReadRecord` (SLA event codec). `RecordEvent`
+keeps the full object snapshot for publishing; persist `StoredEvent(ev)`.
 
 ## Tests
 

@@ -126,7 +126,7 @@ func (h *memHost) adapter() Adapter {
 			}
 			h.mu.Lock()
 			defer h.mu.Unlock()
-			h.history[e.ObjectID] = append(h.history[e.ObjectID], record)
+			h.history[e.ObjectID] = append(h.history[e.ObjectID], StoredEvent(record))
 			h.delivered = append(h.delivered, e)
 			if c := h.conversations[e.ObjectID]; c != nil && e.Conversation != nil {
 				CopyConversationSLA(c, e.Conversation)
