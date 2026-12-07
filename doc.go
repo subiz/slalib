@@ -80,6 +80,11 @@ revision và fingerprint; snapshot policy/calendar chỉ lưu ở event started 
 partition events của conversation sống lâu không phình theo số lượt khách
 nhắn. Conversation lưu trong event bỏ các field SLA không đọc (fields, ratings,
 analysis, media, routing...). Policy tối đa 16 KiB (JSON).
+Event sla_updated không có target: domain phát nó khi lượt tính đổi
+application hoặc projection mà không có transition nào (application chưa có
+target mở, hay gỡ application không còn target mở). Nó mang snapshot object và,
+với application mới, snapshot policy/calendar như event started; nếu không có
+nó, thay đổi đó chỉ nằm trong memory và mất ở lượt Replay sau.
 Breach được giữ lâu dài; event chẩn đoán có TTL 90 ngày từ RecordedAt.
 
 Apply(ctx, object) tự đọc đủ events, dùng clock của engine và không đọc lại

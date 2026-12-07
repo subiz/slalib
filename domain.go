@@ -42,6 +42,8 @@ type Domain interface {
 	// Evaluate selects the policy application for the object and computes the
 	// next state and transitions. NewApplication reports whether a policy
 	// application started in this evaluation (it drives usage statistics).
+	// A change of application or projection without any target transition is
+	// returned as an Updated event; State itself is never persisted.
 	Evaluate(in Evaluation) (next State, events []Event, newApplication bool, err error)
 }
 

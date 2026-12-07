@@ -130,11 +130,17 @@ type TargetState struct {
 type EventType string
 
 const (
-	Started       EventType = "sla_started"
-	DueSoon       EventType = "sla_due_soon"
-	Breached      EventType = "sla_breached"
-	Completed     EventType = "sla_completed"
-	Cancelled     EventType = "sla_cancelled"
+	Started   EventType = "sla_started"
+	DueSoon   EventType = "sla_due_soon"
+	Breached  EventType = "sla_breached"
+	Completed EventType = "sla_completed"
+	Cancelled EventType = "sla_cancelled"
+	// Updated carries no target. A domain emits it when its evaluation changes
+	// the application or the object's SLA projection without any target
+	// transition (an application with no open target yet, or a cleared
+	// application that had none open), so the change is stored in history.
+	// Like Started, it pins the policy snapshot of a new application.
+	Updated       EventType = "sla_updated"
 	PolicyCreated EventType = "sla_policy_created"
 	PolicyUpdated EventType = "sla_policy_updated"
 	PolicyDeleted EventType = "sla_policy_deleted"

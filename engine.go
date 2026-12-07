@@ -432,7 +432,7 @@ func validateSLAPayload(value any) error {
 const slaSnapshotRefresh = 60 * 24 * time.Hour
 
 // commitEvaluation records a wakeup before handing transitions to the service.
-// With pin, started events carry the policy snapshot and calendar; otherwise
+// With pin, started and updated events carry the policy snapshot and calendar; otherwise
 // the snapshot already retained in history stays authoritative.
 func (s *Engine) commitEvaluation(ctx context.Context, row slaRow, d State, events []Event, pin bool) error {
 	if err := validateSLAPayload(d); err != nil {
@@ -447,7 +447,7 @@ func (s *Engine) commitEvaluation(ctx context.Context, row slaRow, d State, even
 			r.ID = idgen.NewEventID()
 		}
 		r.Revision = d.InputRevision
-		if e.Type == Started {
+		if e.Type == Started || e.Type == Updated {
 			r.Fingerprint = d.MatchFingerprint
 			if pin {
 				r.PolicySnapshot = cloneSLAPolicy(d.PolicySnapshot)
@@ -767,7 +767,7 @@ func (s *Engine) applyState(ctx context.Context, dom Domain, row slaRow, o Objec
 // within slaSnapshotRefresh of now.
 func slaSnapshotStale(records []Event, now int64) bool {
 	for _, r := range records {
-		if r.Type == Started && r.PolicySnapshot != nil && r.RecordedAt >= now-slaSnapshotRefresh.Milliseconds() {
+		if (r.Type == Started || r.Type == Updated) && r.PolicySnapshot != nil && r.RecordedAt >= now-slaSnapshotRefresh.Milliseconds() {
 			return false
 		}
 	}

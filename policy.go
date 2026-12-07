@@ -105,6 +105,14 @@ func (s *Engine) loadAccountPolicies(ctx context.Context, account string) ([]*he
 	return policies, nil
 }
 
+// HasPolicies reports whether the account has policies of the object type. It
+// reads sla_policies once per account, then the cache. The engine skips
+// objects of accounts without such policies, so hosts use it to clear the SLA
+// projection an object kept after the last policy was deleted.
+func (s *Engine) HasPolicies(ctx context.Context, account, objectType string) (bool, error) {
+	return s.hasPolicies(ctx, account, objectType)
+}
+
 // hasPolicies reports whether the account has policies of the object type.
 // It reads only the policy cache (one query on first use), never sla_jobs:
 // accounts without SLA cause no job writes, recovery scans or evaluations.
@@ -208,7 +216,7 @@ func (s *Engine) savePolicies(ctx context.Context, account, typ string, policies
 func (s *Engine) updatePolicyStats(ctx context.Context, account, typ string, events []Event, newApplication bool) error {
 	needed := false
 	for _, event := range events {
-		needed = needed || event.Type == Breached || newApplication && event.Type == Started
+		needed = needed || event.Type == Breached || newApplication && (event.Type == Started || event.Type == Updated)
 	}
 	if !needed {
 		return nil
@@ -226,7 +234,7 @@ func (s *Engine) updatePolicyStats(ctx context.Context, account, typ string, eve
 				continue
 			}
 			switch event.Type {
-			case Started:
+			case Started, Updated:
 				if newApplication && !used {
 					p.NumUseds++
 					p.LastUsed = max(p.LastUsed, event.At)

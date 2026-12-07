@@ -101,6 +101,9 @@ func (d State) evaluateConversation(o Object, history []*header.Event, selected 
 	for _, ev := range history {
 		if strings.HasPrefix(ev.GetType(), "sla_") && ev.GetData().GetSlaEvent() != nil {
 			record := slaLibraryEvent(ev, ev.Created)
+			if record.Target == nil {
+				continue // sla_updated carries no target.
+			}
 			knownTargets[string(record.Type)+":"+record.Target.Key] = true
 			// A cancelled/completed target may start again after a new customer turn.
 			if record.Type == Cancelled || record.Type == Completed {

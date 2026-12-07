@@ -50,6 +50,12 @@ Policy CRUD (`CreatePolicy`, `UpdatePolicy`, `DeletePolicy`, `ListPolicies`,
 2. Register it in `Options.Domains` and store policies with `RecordType == Domain.Type()`.
 3. Carry the payload in the `Ticket`/`Record` field of `Object`; transitions arrive
    in `OnSLAEvent` with the same field set.
+4. `State` is never persisted: when `Evaluate` changes the application or the
+   projection without a target transition, return an `Updated` event (no
+   target) so the change is stored in history and replayed.
+5. The engine skips accounts without policies of the type; use
+   `HasPolicies` / `CanSkipRefresh` to clear a projection left by a deleted
+   last policy.
 
 Shared helpers: `AddBusinessTime`, `NextBusinessTime` (business calendar),
 `RecordEvent`, `ReadRecord` (SLA event codec).

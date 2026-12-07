@@ -259,3 +259,73 @@ func TestSnapshotStale(t *testing.T) {
 		t.Fatal("snapshot refresh window")
 	}
 }
+
+// An updated event has no target, survives the codec and pins the snapshot of
+// a new application like a started event.
+func TestUpdatedEventCodecAndPin(t *testing.T) {
+	policy := &header.SLAPolicy{Id: "p", RecordType: "record"}
+	e := Event{ID: "ev1", AccountID: "ac", ObjectType: "record", ObjectID: "r1", Type: Updated, PolicyID: "p", AppliedAt: 1234,
+		Record: &header.Record{AccountId: "ac", Id: "r1", SlaPolicyId: "p"}, PolicySnapshot: policy, Fingerprint: "fp", RecordedAt: 2000}
+	stored, err := RecordEvent(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.GetType() != "sla_updated" || stored.GetData().GetSlaEvent().GetRecordId() != "r1" {
+		t.Fatalf("stored = %v", stored)
+	}
+	got, ok, err := ReadRecord(stored)
+	if err != nil || !ok {
+		t.Fatalf("read: ok=%v err=%v", ok, err)
+	}
+	if got.Type != Updated || got.Target != nil || got.AppliedAt != 1234 || got.PolicyID != "p" || got.PolicySnapshot.GetId() != "p" || got.Fingerprint != "fp" || got.Record.GetSlaPolicyId() != "p" {
+		t.Fatalf("round trip: %+v", got)
+	}
+	if slaSnapshotStale([]Event{got}, 2000) {
+		t.Fatal("updated snapshot not counted as retained")
+	}
+
+	h := newMemHost()
+	now := slaTestNow
+	engine := newMemEngine(h, &now)
+	engine.InitAccount("ac")
+	row := slaRow{Account: "ac", Type: "record", ID: "r1", Kind: "object"}
+	d := State{InputRevision: 7, EvaluatedAt: now, PolicySnapshot: policy, Timezone: "UTC", MatchFingerprint: "fp"}
+	if err := engine.commitEvaluation(context.Background(), row, d, []Event{{AccountID: "ac", ObjectType: "record", ObjectID: "r1", Type: Updated, PolicyID: "p", Record: &header.Record{AccountId: "ac", Id: "r1"}, RecordedAt: now}}, true); err != nil {
+		t.Fatal(err)
+	}
+	engine.Wait()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.delivered) != 1 || h.delivered[0].PolicySnapshot.GetId() != "p" || h.delivered[0].Timezone != "UTC" || h.delivered[0].Fingerprint != "fp" || h.delivered[0].Revision != 7 {
+		t.Fatalf("delivered = %+v", h.delivered)
+	}
+}
+
+// A target-less sla_updated event in a conversation's history must not crash
+// the evaluation, which indexes the history's targets.
+func TestConversationHistoryWithUpdatedEvent(t *testing.T) {
+	h := newMemHost()
+	now := slaTestNow - 1
+	engine := newMemEngine(h, &now)
+	c := slaTestConversation()
+	engine.InitAccount(c.AccountId)
+	if _, err := engine.CreatePolicy(policyCtx(c.AccountId), &header.SLAPolicy{AccountId: c.AccountId, RecordType: "conversation", Name: "p", FirstContactDueSec: 60, ConvoConditions: slaTestChannelFilter("website")}); err != nil {
+		t.Fatal(err)
+	}
+	now = slaTestNow
+	updated, err := RecordEvent(Event{ID: "u1", AccountID: c.AccountId, ObjectType: "conversation", ObjectID: c.Id, Type: Updated, Conversation: c, RecordedAt: now - 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.history[c.Id] = []*header.Event{updated, slaTestMessage("customer", "user", now)}
+	h.conversations[c.Id] = slaCloneConversation(c)
+	h.mu.Unlock()
+	if err := engine.Apply(context.Background(), Object{AccountID: c.AccountId, Type: "conversation", ID: c.Id, Revision: now, Conversation: c}); err != nil {
+		t.Fatal(err)
+	}
+	engine.Wait()
+	if got := h.types(); len(got) != 1 || got[0] != Started {
+		t.Fatalf("events = %v, want [sla_started]", got)
+	}
+}

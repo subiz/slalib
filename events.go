@@ -158,6 +158,9 @@ func slaLibraryEvent(ev *header.Event, now int64) Event {
 		key = strings.TrimPrefix(key, prefix)
 	}
 	target := &TargetState{Key: key, Kind: t.SlaType, StartedAt: t.StartedAt, CompletedAt: t.CompletedAt, DueAt: t.DueAt, BreachedAt: t.BreachedAt}
+	if kind == Updated {
+		target = nil
+	}
 	at := now
 	if kind == Breached {
 		at = t.BreachedAt
@@ -165,10 +168,10 @@ func slaLibraryEvent(ev *header.Event, now int64) Event {
 	if kind == Completed {
 		at = t.CompletedAt
 	}
-	if kind == Cancelled {
+	if kind == Cancelled && target != nil {
 		target.CancelledAt = now
 	}
-	if kind == DueSoon {
+	if kind == DueSoon && target != nil {
 		target.RemindedAt = now
 	}
 	appliedAt := ev.GetData().GetConversation().GetSlaAppliedAt()
@@ -218,6 +221,9 @@ func slaHeaderEvent(e Event) *header.Event {
 		if e.Type != Breached {
 			ev.SourceEventId = typ + ":" + t.Key
 		}
+	} else if e.Type == Updated {
+		// No target: the SLA event only identifies the object and application.
+		ev.Data.SlaEvent = &header.SLAEvent{Id: e.ID, AccountId: e.AccountID, RecordId: e.ObjectID, RecordType: e.ObjectType, SlaPolicyId: e.PolicyID, Status: "updated"}
 	}
 	return ev
 }
