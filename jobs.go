@@ -100,6 +100,37 @@ func (s *Engine) releaseJobs(jobs []slaJob) {
 	}
 }
 
+// storageLock returns the account's sla_jobs storage lock. Recovery scans hold
+// it exclusively; object writes share it. Accounts are few and long-lived, so
+// locks are kept for the engine's lifetime.
+func (s *Engine) storageLock(account string) *sync.RWMutex {
+	s.storageMu.Lock()
+	defer s.storageMu.Unlock()
+	if s.storage == nil {
+		s.storage = map[string]*sync.RWMutex{}
+	}
+	l := s.storage[account]
+	if l == nil {
+		l = &sync.RWMutex{}
+		s.storage[account] = l
+	}
+	return l
+}
+
+// lockObjectStorage serializes sla_jobs writes and deletes of one object and
+// excludes recovery scans of its account. Different objects of an account write
+// concurrently: they own disjoint job slots, and holding one account-wide lock
+// across Cassandra round-trips capped a busy account at one write at a time.
+func (s *Engine) lockObjectStorage(row slaRow) func() {
+	storage := s.storageLock(row.Account)
+	storage.RLock()
+	unlock := header.KLock(s.keyspace + ".sla_jobs:storage:" + row.Account + ":" + row.Kind + ":" + row.Type + ":" + row.ID)
+	return func() {
+		unlock()
+		storage.RUnlock()
+	}
+}
+
 // Each object owns at most two rows per hour bucket: one immediate wakeup and
 // one scheduled check. Rewrites overwrite the same cells, so chatty objects no
 // longer leave one tombstone per write in the partition recovery scans.
@@ -123,7 +154,7 @@ func (s *Engine) enqueueJob(ctx context.Context, row slaRow, due int64, schedule
 	if due == 1 {
 		due = time.Now().UnixMilli()
 	}
-	defer header.KLock(s.keyspace + ".sla_jobs:storage:" + row.Account)()
+	defer s.lockObjectStorage(row)()
 	now := s.now()
 	j := slaJob{AccountID: row.Account, ObjectType: row.Type, ObjectID: row.ID, ID: slaJobID(row, due <= now), Due: due, Hour: max(int64(1), due/3600000), ExpiresAt: now + 7776000000}
 	s.mu.Lock()
@@ -172,7 +203,9 @@ func (s *Engine) enqueueJob(ctx context.Context, row slaRow, due int64, schedule
 func (s *Engine) recoverAccount(ctx context.Context, account string) error {
 	// Serialize scans with enqueue/delete so a scan cannot resurrect a finished
 	// job or miss a local insert while marking the bucket loaded.
-	defer header.KLock(s.keyspace + ".sla_jobs:storage:" + account)()
+	storage := s.storageLock(account)
+	storage.Lock()
+	defer storage.Unlock()
 	now := s.now()
 	currentHour := now / 3600000
 	cutoff := now - 24*3600000
@@ -189,7 +222,7 @@ func (s *Engine) recoverAccount(ctx context.Context, account string) error {
 			}
 		}
 		if len(s.rowJobs[row]) == 0 {
-			delete(s.pending, row)
+			s.setPending(row, 0)
 			delete(s.failures, row)
 		}
 	}
@@ -299,7 +332,7 @@ func (s *Engine) scanJobBucket(ctx context.Context, account string, hour, cutoff
 
 func (s *Engine) finishJobs(ctx context.Context, row slaRow, jobs []slaJob) error {
 	if s.session != nil && len(jobs) > 0 {
-		defer header.KLock(s.keyspace + ".sla_jobs:storage:" + row.Account)()
+		defer s.lockObjectStorage(row)()
 		// Keep batches bounded even if many redundant wakeups accumulated.
 		for start := 0; start < len(jobs); start += 100 {
 			batch := s.session.NewBatch(gocql.LoggedBatch).WithContext(ctx)
@@ -329,11 +362,7 @@ func (s *Engine) finishJobs(ctx context.Context, row slaRow, jobs []slaJob) erro
 			next = j.Due
 		}
 	}
-	if next > 0 {
-		s.pending[row] = next
-	} else {
-		delete(s.pending, row)
-	}
+	s.setPending(row, next)
 	s.mu.Unlock()
 	return nil
 }

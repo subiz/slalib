@@ -43,13 +43,16 @@ type Engine struct {
 	jobs             map[string]slaJob          // job key -> job; mutate via putJob/dropJob
 	rowJobs          map[slaRow]map[string]bool // index: object -> job keys
 	accountRows      map[string]map[slaRow]bool // index: account -> objects with cached jobs
-	pending          map[slaRow]int64
+	pending          map[slaRow]int64           // row -> due; mutate via setPending
+	dueHeap          slaDueHeap                 // min-heap over pending, may hold stale entries
 	wake             chan struct{}
 	account          func(string, bool) (*apb.Account, error)
 	now              func() int64
 	newID            func(string, string) int64
 	running          map[slaRow]bool
 	writeTS          int64 // last sla_jobs write timestamp (µs), guarded by mu
+	storageMu        sync.Mutex
+	storage          map[string]*sync.RWMutex // account -> sla_jobs storage lock
 }
 
 // Options configure an Engine. Keyspace and Adapter are required.
@@ -406,7 +409,7 @@ func (s *Engine) evaluateHistory(ctx context.Context, row slaRow) (State, []Even
 func (s *Engine) scheduleEarlier(row slaRow, due int64) {
 	s.mu.Lock()
 	if current := s.pending[row]; current == 0 || due < current {
-		s.pending[row] = due
+		s.setPending(row, due)
 	}
 	s.mu.Unlock()
 	select {
@@ -506,11 +509,7 @@ func (s *Engine) commitEvaluation(ctx context.Context, row slaRow, d State, even
 
 func (s *Engine) schedule(row slaRow, due int64) {
 	s.mu.Lock()
-	if due > 0 {
-		s.pending[row] = due
-	} else {
-		delete(s.pending, row)
-	}
+	s.setPending(row, due)
 	s.mu.Unlock()
 	select {
 	case s.wake <- struct{}{}:
@@ -612,19 +611,8 @@ func (s *Engine) runWorkers(ctx context.Context) error {
 		case <-tick.C:
 		case <-s.wake:
 		}
-		now := time.Now().UnixMilli()
 		s.mu.Lock()
-		for row, due := range s.pending {
-			if due > now || s.running[row] {
-				continue
-			}
-			select {
-			case queue <- row:
-				s.running[row] = true
-				delete(s.pending, row)
-			default:
-			}
-		}
+		s.dispatchDue(queue, time.Now().UnixMilli())
 		s.mu.Unlock()
 	}
 }
